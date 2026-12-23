@@ -93,12 +93,49 @@
             "09": "septiembre", "10": "octubre", "11": "noviembre", "12": "diciembre"
         };
 
+        const NOMBRES_MESES_CORTOS = {
+            "01": "Ene", "02": "Feb", "03": "Mar", "04": "Abr",
+            "05": "May", "06": "Jun", "07": "Jul", "08": "Ago",
+            "09": "Sep", "10": "Oct", "11": "Nov", "12": "Dic"
+        };
+
+        const MESES_ORDEN = ["01", "02", "03", "04", "05", "06", "07", "08", "09", "10", "11", "12"];
+
         const BASE_EGRESOS = ["otros"];
         const BASE_INGRESOS = ["otros"];
         const PALETA_COLORES = ['#3b82f6', '#10b981', '#f59e0b', '#ef4444', '#8b5cf6', '#06b6d4', '#ec4899', '#84cc16', '#f97316', '#6366f1'];
 
+        const obtenerFechaLocalISO = (fechaObj = new Date()) => {
+            const anio = fechaObj.getFullYear();
+            const mes = String(fechaObj.getMonth() + 1).padStart(2, '0');
+            const dia = String(fechaObj.getDate()).padStart(2, '0');
+            return `${anio}-${mes}-${dia}`;
+        };
+
+        const obtenerMesLocalActual = () => obtenerFechaLocalISO().slice(0, 7);
+        const obtenerAnioLocalActual = () => String(new Date().getFullYear());
+        const esAnioSolo = (codigo) => typeof codigo === 'string' && /^\d{4}$/.test(codigo);
+        const esMesEspecifico = (codigo) => typeof codigo === 'string' && /^\d{4}-\d{2}$/.test(codigo);
+
+        const obtenerFechaSugeridaParaPeriodo = (periodo) => {
+            const hoyISO = obtenerFechaLocalISO();
+            const mesActual = hoyISO.slice(0, 7);
+            const anioActual = hoyISO.slice(0, 4);
+            if (!periodo || periodo === 'Consolidado Total' || periodo === mesActual || periodo === anioActual) {
+                return hoyISO;
+            }
+            if (esMesEspecifico(periodo)) {
+                return `${periodo}-01`;
+            }
+            if (esAnioSolo(periodo)) {
+                return `${periodo}-01-01`;
+            }
+            return hoyISO;
+        };
+
         const formatoMesEspanol = (codigo) => {
-            if (codigo === "Consolidado Total") return codigo;
+            if (codigo === "Consolidado Total") return "Consolidado Total (Histórico)";
+            if (esAnioSolo(codigo)) return `Todo ${codigo} (Resumen Anual)`;
             try {
                 const [anio, mes] = codigo.split("-");
                 return `${NOMBRES_MESES[mes] || mes} ${anio}`;
@@ -211,11 +248,13 @@
 
             // Campos del formulario
             const [tipo, setTipo] = useState('Egreso');
-            const [fecha, setFecha] = useState(() => new Date().toISOString().split('T')[0]);
+            const [fecha, setFecha] = useState(() => obtenerFechaLocalISO());
             const [categoria, setCategoria] = useState('');
             const [monto, setMonto] = useState('');
             const [detalle, setDetalle] = useState('');
-            const [periodoSeleccionado, setPeriodoSeleccionado] = useState('Consolidado Total');
+            const [anioSeleccionado, setAnioSeleccionado] = useState(() => obtenerAnioLocalActual());
+            const [periodoSeleccionado, setPeriodoSeleccionado] = useState(() => obtenerMesLocalActual());
+            const haInicializadoPeriodoRef = useRef(false);
 
             // Categorías personalizadas guardadas localmente por usuario
             const [categoriasPersonalizadas, setCategoriasPersonalizadas] = useState([]);
@@ -234,8 +273,10 @@
             // Referencias para gráficos de Chart.js
             const canvasDonaRef = useRef(null);
             const canvasBarrasRef = useRef(null);
+            const canvasAnualRef = useRef(null);
             const chartDonaInstance = useRef(null);
             const chartBarrasInstance = useRef(null);
+            const chartAnualInstance = useRef(null);
 
             // Sincronizar clase darkMode en <html> y persistir en localStorage
             useEffect(() => {
@@ -292,19 +333,31 @@
                 return () => subscription?.unsubscribe?.();
             }, []);
 
-            // Carga de datos de Supabase estrictamente para el usuario autenticado
+            // Carga de datos de Supabase estrictamente para el usuario autenticado (con paginación multi-año)
             const cargarMovimientos = async () => {
                 if (!supabaseClient || !session?.user?.id) return;
                 setCargando(true);
                 try {
-                    const { data, error } = await supabaseClient
-                        .from('movimientos')
-                        .select('*')
-                        .eq('user_id', session.user.id)
-                        .order('fecha', { ascending: false });
+                    const TAMANO_LOTE = 1000;
+                    let todosLosDatos = [];
+                    let desde = 0;
 
-                    if (error) throw error;
-                    const datos = data || [];
+                    while (true) {
+                        const { data, error } = await supabaseClient
+                            .from('movimientos')
+                            .select('*')
+                            .eq('user_id', session.user.id)
+                            .order('fecha', { ascending: false })
+                            .range(desde, desde + TAMANO_LOTE - 1);
+
+                        if (error) throw error;
+                        const lote = data || [];
+                        todosLosDatos = todosLosDatos.concat(lote);
+                        if (lote.length < TAMANO_LOTE) break;
+                        desde += TAMANO_LOTE;
+                    }
+
+                    const datos = todosLosDatos;
                     setMovimientos(datos);
 
                     // Guardar copia local segura indexada por el usuario
@@ -315,10 +368,12 @@
                     }
                     setModoOffline(false);
 
-                    // Seleccionar mes actual por defecto si existen datos
-                    const mesActual = new Date().toISOString().slice(0, 7);
-                    const meses = [...new Set(datos.map(d => d.fecha?.slice(0, 7)).filter(Boolean))];
-                    if (meses.includes(mesActual) && periodoSeleccionado === 'Consolidado Total') {
+                    // Seleccionar año y mes actual por defecto solo en la carga inicial
+                    if (!haInicializadoPeriodoRef.current) {
+                        haInicializadoPeriodoRef.current = true;
+                        const mesActual = obtenerMesLocalActual();
+                        const anioActual = obtenerAnioLocalActual();
+                        setAnioSeleccionado(anioActual);
                         setPeriodoSeleccionado(mesActual);
                     }
                 } catch (err) {
@@ -403,6 +458,7 @@
                     setSession(null);
                     setMovimientos([]);
                     setClientes([]);
+                    haInicializadoPeriodoRef.current = false;
                     mostrarAlerta('Has cerrado sesión correctamente.');
                 } catch (err) {
                     mostrarAlerta('Error al cerrar sesión', 'error');
@@ -650,12 +706,110 @@
                 }
             }, [tipo, categoriasEgreso, categoriasIngreso, editandoId]);
 
-            // Periodos disponibles
-            const listaPeriodos = useMemo(() => {
-                const meses = movimientos.map(m => m.fecha?.slice(0, 7)).filter(Boolean);
-                const unicos = Array.from(new Set(meses)).sort().reverse();
-                return ['Consolidado Total', ...unicos];
+            // Años y periodos disponibles dinámicamente (incluye años con datos, año actual y año siguiente ej. 2027)
+            const { listaAnios, conteoPorAnio, conteoPorMes } = useMemo(() => {
+                const anioActualNum = new Date().getFullYear();
+                const aniosSet = new Set([String(anioActualNum), String(anioActualNum + 1)]);
+                const mapAnio = {};
+                const mapMes = {};
+
+                movimientos.forEach(m => {
+                    if (!m.fecha) return;
+                    const anio = m.fecha.slice(0, 4);
+                    const mes = m.fecha.slice(0, 7);
+                    if (/^\d{4}$/.test(anio)) {
+                        aniosSet.add(anio);
+                        mapAnio[anio] = (mapAnio[anio] || 0) + 1;
+                    }
+                    if (/^\d{4}-\d{2}$/.test(mes)) {
+                        mapMes[mes] = (mapMes[mes] || 0) + 1;
+                    }
+                });
+
+                const aniosOrdenados = Array.from(aniosSet).sort((a, b) => Number(a) - Number(b));
+                return {
+                    listaAnios: aniosOrdenados,
+                    conteoPorAnio: mapAnio,
+                    conteoPorMes: mapMes
+                };
             }, [movimientos]);
+
+            // Lista de periodos mostrados en el selector según el año elegido
+            const listaPeriodos = useMemo(() => {
+                if (anioSeleccionado === 'todos') {
+                    const mesesConDatos = Object.keys(conteoPorMes).sort().reverse();
+                    return ['Consolidado Total', ...mesesConDatos];
+                }
+                const mesesDelAnio = MESES_ORDEN.map(m => `${anioSeleccionado}-${m}`);
+                return [anioSeleccionado, ...mesesDelAnio];
+            }, [anioSeleccionado, conteoPorMes]);
+
+            const etiquetaOpcionPeriodo = (codigo) => {
+                if (codigo === 'Consolidado Total') {
+                    const total = movimientos.length;
+                    return total > 0 ? `Consolidado Total (${total} mov.)` : 'Consolidado Total (Histórico)';
+                }
+                if (esAnioSolo(codigo)) {
+                    const cant = conteoPorAnio[codigo] || 0;
+                    return cant > 0 ? `Todo ${codigo} (${cant} mov.)` : `Todo ${codigo} (Resumen Anual)`;
+                }
+                const cantMes = conteoPorMes[codigo] || 0;
+                const nombre = formatoMesEspanol(codigo);
+                return cantMes > 0 ? `${nombre} (${cantMes})` : nombre;
+            };
+
+            // Cambiar año activo con selección inteligente de mes y sincronización de fecha en el formulario
+            const cambiarAnio = (nuevoAnio) => {
+                setAnioSeleccionado(nuevoAnio);
+                setFiltroCategoria('todas');
+
+                let nuevoPeriodo = 'Consolidado Total';
+                if (nuevoAnio !== 'todos') {
+                    const anioActual = obtenerAnioLocalActual();
+                    if (nuevoAnio === anioActual) {
+                        nuevoPeriodo = obtenerMesLocalActual();
+                    } else if (Number(nuevoAnio) > Number(anioActual)) {
+                        const mesesDelAnioConDatos = Object.keys(conteoPorMes)
+                            .filter(m => m.startsWith(`${nuevoAnio}-`))
+                            .sort();
+                        nuevoPeriodo = mesesDelAnioConDatos.length > 0
+                            ? mesesDelAnioConDatos[mesesDelAnioConDatos.length - 1]
+                            : `${nuevoAnio}-01`;
+                    } else {
+                        nuevoPeriodo = nuevoAnio;
+                    }
+                }
+
+                setPeriodoSeleccionado(nuevoPeriodo);
+                if (!editandoId) {
+                    setFecha(obtenerFechaSugeridaParaPeriodo(nuevoPeriodo));
+                }
+            };
+
+            // Cambiar periodo dentro del selector desplegable
+            const cambiarPeriodo = (nuevoPeriodo) => {
+                setPeriodoSeleccionado(nuevoPeriodo);
+                setFiltroCategoria('todas');
+                if (esMesEspecifico(nuevoPeriodo)) {
+                    const anioDelMes = nuevoPeriodo.slice(0, 4);
+                    if (anioSeleccionado !== 'todos' && anioSeleccionado !== anioDelMes) {
+                        setAnioSeleccionado(anioDelMes);
+                    }
+                } else if (esAnioSolo(nuevoPeriodo)) {
+                    setAnioSeleccionado(nuevoPeriodo);
+                }
+                if (!editandoId) {
+                    setFecha(obtenerFechaSugeridaParaPeriodo(nuevoPeriodo));
+                }
+            };
+
+            // Abrir el formulario pre-alineado con el periodo seleccionado
+            const abrirFormularioParaPeriodo = () => {
+                if (editandoId) cancelarEdicion();
+                setFecha(obtenerFechaSugeridaParaPeriodo(periodoSeleccionado));
+                setFormAbierto(true);
+                window.scrollTo({ top: 0, behavior: 'smooth' });
+            };
 
             // Lista consolidada de todas las categorías disponibles en el periodo
             const todasCategoriasPeriodo = useMemo(() => {
@@ -738,11 +892,13 @@
                 ingresos, 
                 egresos, 
                 disponible, 
-                resumenCategorias, 
+                resumenCategorias,
+                resumenMensualAnio,
                 gastoPromedioDiario, 
                 gastoDiarioRestante, 
                 diasQueVan, 
-                diasRestantes, 
+                diasRestantes,
+                esPeriodoFuturo,
                 mayorGasto, 
                 tasaAhorro 
             } = useMemo(() => {
@@ -751,6 +907,10 @@
                 const mapaCat = {};
                 let maxGastoObj = null;
                 const diasConGasto = new Set();
+                const mapaMensual = {};
+                MESES_ORDEN.forEach(m => {
+                    mapaMensual[m] = { mes: NOMBRES_MESES_CORTOS[m], ingresos: 0, egresos: 0 };
+                });
 
                 const basePeriodo = periodoSeleccionado === 'Consolidado Total'
                     ? movimientos
@@ -759,12 +919,20 @@
                 basePeriodo.forEach(m => {
                     const valor = parseFloat(m.monto) || 0;
                     const tipoNormal = m.tipo?.toLowerCase();
+                    const mesCodigo = m.fecha && m.fecha.length >= 7 ? m.fecha.slice(5, 7) : null;
+
                     if (tipoNormal === 'ingreso') {
                         ing += valor;
+                        if (mesCodigo && mapaMensual[mesCodigo]) {
+                            mapaMensual[mesCodigo].ingresos += valor;
+                        }
                     } else if (tipoNormal === 'egreso') {
                         egr += valor;
                         const cat = capitalizar(m.categoria);
                         mapaCat[cat] = (mapaCat[cat] || 0) + valor;
+                        if (mesCodigo && mapaMensual[mesCodigo]) {
+                            mapaMensual[mesCodigo].egresos += valor;
+                        }
 
                         if (m.fecha) diasConGasto.add(m.fecha.split('T')[0]);
                         if (!maxGastoObj || valor > maxGastoObj.monto) {
@@ -782,7 +950,9 @@
                     .map(([nombre, total]) => ({ nombre, total }))
                     .sort((a, b) => b.total - a.total);
 
-                // Cálculo de días transcurridos y restantes según el periodo analizado
+                const resMensual = MESES_ORDEN.map(m => mapaMensual[m]);
+
+                // Cálculo de días transcurridos y restantes según el periodo analizado (mensual, anual o histórico)
                 const hoy = new Date();
                 const anioHoy = hoy.getFullYear();
                 const mesHoy = hoy.getMonth() + 1;
@@ -790,26 +960,47 @@
 
                 let cantDiasQueVan = 0;
                 let cantDiasRestantes = 0;
-                let totalDiasMes = 0;
+                let totalDiasPeriodo = 0;
+                let futuro = false;
 
-                if (periodoSeleccionado !== 'Consolidado Total' && periodoSeleccionado.includes('-')) {
+                if (esMesEspecifico(periodoSeleccionado)) {
                     const [anioStr, mesStr] = periodoSeleccionado.split('-');
                     const anioP = parseInt(anioStr, 10);
                     const mesP = parseInt(mesStr, 10);
-                    totalDiasMes = new Date(anioP, mesP, 0).getDate();
+                    totalDiasPeriodo = new Date(anioP, mesP, 0).getDate();
 
                     if (anioP === anioHoy && mesP === mesHoy) {
                         // Mes en curso: días transcurridos hasta hoy inclusive
-                        cantDiasQueVan = Math.min(diaHoy, totalDiasMes);
-                        cantDiasRestantes = Math.max(0, totalDiasMes - cantDiasQueVan);
+                        cantDiasQueVan = Math.min(diaHoy, totalDiasPeriodo);
+                        cantDiasRestantes = Math.max(0, totalDiasPeriodo - cantDiasQueVan);
                     } else if (anioP < anioHoy || (anioP === anioHoy && mesP < mesHoy)) {
                         // Mes pasado: transcurrieron todos los días del mes y quedan 0
-                        cantDiasQueVan = totalDiasMes;
+                        cantDiasQueVan = totalDiasPeriodo;
                         cantDiasRestantes = 0;
                     } else {
-                        // Mes futuro: aún no transcurren días
+                        // Mes futuro (ej. enero 2027): aún no transcurren días
                         cantDiasQueVan = 0;
-                        cantDiasRestantes = totalDiasMes;
+                        cantDiasRestantes = totalDiasPeriodo;
+                        futuro = true;
+                    }
+                } else if (esAnioSolo(periodoSeleccionado)) {
+                    const anioP = parseInt(periodoSeleccionado, 10);
+                    const esBisiesto = (anioP % 4 === 0 && anioP % 100 !== 0) || (anioP % 400 === 0);
+                    totalDiasPeriodo = esBisiesto ? 366 : 365;
+
+                    if (anioP === anioHoy) {
+                        const inicioAnio = new Date(anioHoy, 0, 1);
+                        const hoyLocal = new Date(anioHoy, mesHoy - 1, diaHoy);
+                        cantDiasQueVan = Math.floor((hoyLocal - inicioAnio) / 86400000) + 1;
+                        cantDiasRestantes = Math.max(0, totalDiasPeriodo - cantDiasQueVan);
+                    } else if (anioP < anioHoy) {
+                        cantDiasQueVan = totalDiasPeriodo;
+                        cantDiasRestantes = 0;
+                    } else {
+                        // Año futuro (ej. 2027)
+                        cantDiasQueVan = 0;
+                        cantDiasRestantes = totalDiasPeriodo;
+                        futuro = true;
                     }
                 } else {
                     // Consolidado Total: días en los que hubo registros
@@ -817,19 +1008,20 @@
                     cantDiasRestantes = 0;
                 }
 
-                // 1. Gasto Diario Promedio: Total gastado en lo que va del mes / número de días que va del mes
+                // 1. Gasto Diario Promedio
                 const promedioDiario = cantDiasQueVan > 0 ? (egr / cantDiasQueVan) : 0;
 
-                // 2. Gasto Diario Restante: (Ingreso total - Gasto total de lo que va del mes) / número de días restantes
+                // 2. Gasto Diario Restante
                 const saldoRestante = ing - egr;
                 let restanteDiario = 0;
                 if (cantDiasRestantes > 0) {
                     restanteDiario = saldoRestante / cantDiasRestantes;
-                } else if (periodoSeleccionado !== 'Consolidado Total' && cantDiasRestantes === 0 && cantDiasQueVan === totalDiasMes) {
-                    if (periodoSeleccionado === `${anioHoy}-${String(mesHoy).padStart(2, '0')}`) {
-                        restanteDiario = saldoRestante; // Último día del mes
+                } else if (periodoSeleccionado !== 'Consolidado Total' && cantDiasRestantes === 0 && cantDiasQueVan === totalDiasPeriodo) {
+                    const mesHoyStr = `${anioHoy}-${String(mesHoy).padStart(2, '0')}`;
+                    if (periodoSeleccionado === mesHoyStr || periodoSeleccionado === String(anioHoy)) {
+                        restanteDiario = saldoRestante; // Último día del periodo
                     } else {
-                        restanteDiario = 0; // Mes ya concluido
+                        restanteDiario = 0; // Periodo ya concluido
                     }
                 }
 
@@ -840,10 +1032,12 @@
                     egresos: egr,
                     disponible: saldoRestante,
                     resumenCategorias: resCat,
+                    resumenMensualAnio: resMensual,
                     gastoPromedioDiario: promedioDiario,
                     gastoDiarioRestante: restanteDiario,
                     diasQueVan: cantDiasQueVan,
                     diasRestantes: cantDiasRestantes,
+                    esPeriodoFuturo: futuro,
                     mayorGasto: maxGastoObj,
                     tasaAhorro: tasa
                 };
@@ -875,7 +1069,7 @@
             const iniciarEdicion = (m) => {
                 setEditandoId(m.id);
                 setTipo(m.tipo ? capitalizar(m.tipo) : 'Egreso');
-                setFecha(m.fecha ? m.fecha.split('T')[0] : new Date().toISOString().split('T')[0]);
+                setFecha(m.fecha ? m.fecha.split('T')[0] : obtenerFechaLocalISO());
                 setCategoria(capitalizar(m.categoria));
                 setMonto(String(m.monto || ''));
                 setDetalle(m.detalle || '');
@@ -888,6 +1082,7 @@
                 setEditandoId(null);
                 setMonto('');
                 setDetalle('');
+                setFecha(obtenerFechaSugeridaParaPeriodo(periodoSeleccionado));
                 setFormAbierto(false);
             };
 
@@ -928,11 +1123,22 @@
                             .insert([payload]);
 
                         if (error) throw error;
-                        mostrarAlerta('¡Movimiento guardado con éxito!');
+                        mostrarAlerta(`¡Movimiento guardado en ${formatoMesEspanol(fecha.slice(0, 7))}!`);
                         setMonto('');
                         setDetalle('');
                         setFormAbierto(false);
                     }
+
+                    // Si el movimiento guardado corresponde a otro año/mes no visible, cambiar automáticamente a ese periodo
+                    if (fecha && fecha.length >= 7) {
+                        const anioGuardado = fecha.slice(0, 4);
+                        const mesGuardado = fecha.slice(0, 7);
+                        if (periodoSeleccionado !== 'Consolidado Total' && !fecha.startsWith(periodoSeleccionado)) {
+                            setAnioSeleccionado(anioGuardado);
+                            setPeriodoSeleccionado(mesGuardado);
+                        }
+                    }
+
                     cargarMovimientos();
                 } catch (err) {
                     mostrarAlerta(err.message || 'Error al guardar movimiento', 'error');
@@ -1102,11 +1308,69 @@
                     });
                 }
 
+                // Gráfico Anual: Evolución Mensual (Ingresos vs Egresos Ene-Dic)
+                if (canvasAnualRef.current && esAnioSolo(periodoSeleccionado) && (ingresos > 0 || egresos > 0)) {
+                    if (chartAnualInstance.current) chartAnualInstance.current.destroy();
+
+                    chartAnualInstance.current = new Chart(canvasAnualRef.current, {
+                        type: 'bar',
+                        data: {
+                            labels: resumenMensualAnio.map(m => m.mes),
+                            datasets: [
+                                {
+                                    label: 'Ingresos',
+                                    data: resumenMensualAnio.map(m => m.ingresos),
+                                    backgroundColor: '#10b981',
+                                    borderRadius: 6
+                                },
+                                {
+                                    label: 'Egresos',
+                                    data: resumenMensualAnio.map(m => m.egresos),
+                                    backgroundColor: '#f43f5e',
+                                    borderRadius: 6
+                                }
+                            ]
+                        },
+                        options: {
+                            responsive: true,
+                            maintainAspectRatio: false,
+                            plugins: {
+                                legend: {
+                                    position: 'top',
+                                    labels: { color: colorTexto, boxWidth: 12, padding: 14, font: { family: 'Plus Jakarta Sans', size: 11, weight: '600' } }
+                                },
+                                tooltip: {
+                                    callbacks: {
+                                        label: (context) => ` ${context.dataset.label}: S/ ${Number(context.raw).toLocaleString('es-PE', { minimumFractionDigits: 2 })}`
+                                    }
+                                },
+                                datalabels: { display: false }
+                            },
+                            scales: {
+                                x: {
+                                    grid: { display: false },
+                                    ticks: { color: colorTexto, font: { family: 'Plus Jakarta Sans', size: 11, weight: '500' } }
+                                },
+                                y: {
+                                    grace: '12%',
+                                    grid: { color: colorGrid },
+                                    ticks: {
+                                        color: colorTexto,
+                                        font: { family: 'Plus Jakarta Sans', size: 11 },
+                                        callback: (v) => `S/ ${v}`
+                                    }
+                                }
+                            }
+                        }
+                    });
+                }
+
                 return () => {
                     if (chartDonaInstance.current) chartDonaInstance.current.destroy();
                     if (chartBarrasInstance.current) chartBarrasInstance.current.destroy();
+                    if (chartAnualInstance.current) chartAnualInstance.current.destroy();
                 };
-            }, [resumenCategorias, isDarkMode, session]);
+            }, [resumenCategorias, resumenMensualAnio, periodoSeleccionado, ingresos, egresos, isDarkMode, session]);
 
             const porcentajeConsumido = ingresos > 0 ? Math.min((egresos / ingresos) * 100, 100) : (egresos > 0 ? 100 : 0);
 
@@ -1612,12 +1876,18 @@
                                 }`}>
                                     <Icon name={editandoId ? "edit" : "plus"} className="w-4 h-4" />
                                 </span>
-                                <div className="flex items-center gap-2">
+                                <div className="flex items-center gap-2 flex-wrap">
                                     <span>{editandoId ? 'Editar Movimiento' : 'Ingresar Nuevo Movimiento'}</span>
-                                    {editandoId && (
+                                    {editandoId ? (
                                         <span className="text-xs bg-amber-100 dark:bg-amber-900/60 text-amber-700 dark:text-amber-300 font-bold px-2 py-0.5 rounded-full">
                                             Modo edición activo
                                         </span>
+                                    ) : (
+                                        anioSeleccionado !== 'todos' && anioSeleccionado !== obtenerAnioLocalActual() && (
+                                            <span className="text-xs bg-blue-100 dark:bg-blue-900/60 text-blue-700 dark:text-blue-300 font-bold px-2 py-0.5 rounded-full">
+                                                {anioSeleccionado}
+                                            </span>
+                                        )
                                     )}
                                 </div>
                             </div>
@@ -1662,7 +1932,18 @@
 
                                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                                     <div>
-                                        <label className="block text-xs font-bold uppercase tracking-wider text-slate-400 dark:text-slate-500 mb-1">Fecha</label>
+                                        <div className="flex items-center justify-between mb-1">
+                                            <label className="block text-xs font-bold uppercase tracking-wider text-slate-400 dark:text-slate-500">Fecha</label>
+                                            {fecha && fecha.length >= 7 && (
+                                                <span className={`text-[11px] font-bold px-2 py-0.5 rounded-full capitalize ${
+                                                    Number(fecha.slice(0, 4)) > Number(obtenerAnioLocalActual())
+                                                        ? 'bg-indigo-50 dark:bg-indigo-950/60 text-indigo-600 dark:text-indigo-300 border border-indigo-200/70 dark:border-indigo-800/60'
+                                                        : 'bg-slate-100 dark:bg-slate-800 text-slate-500 dark:text-slate-400'
+                                                }`}>
+                                                    {formatoMesEspanol(fecha.slice(0, 7))}
+                                                </span>
+                                            )}
+                                        </div>
                                         <input
                                             type="date"
                                             value={fecha}
@@ -1769,21 +2050,76 @@
                         )}
                     </section>
 
-                    {/* Selector de Periodo */}
-                    <section className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800/80 rounded-2xl p-4 sm:p-5 shadow-sm flex flex-col sm:flex-row items-center justify-between gap-3 transition-colors duration-300">
-                        <div className="flex items-center space-x-2 text-slate-700 dark:text-slate-200 font-semibold text-sm w-full sm:w-auto">
-                            <Icon name="calendar" className="w-5 h-5 text-blue-600 dark:text-blue-400" />
-                            <span>Periodo de Análisis:</span>
+                    {/* Selector de Año y Periodo de Análisis */}
+                    <section className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800/80 rounded-2xl p-4 sm:p-5 shadow-sm space-y-3.5 transition-colors duration-300">
+                        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                            <div className="flex items-center space-x-2 text-slate-700 dark:text-slate-200 font-semibold text-sm">
+                                <Icon name="calendar" className="w-5 h-5 text-blue-600 dark:text-blue-400" />
+                                <span>Periodo de Análisis:</span>
+                            </div>
+
+                            {/* Selector rápido de Año (incluye 2026, 2027 y años con registros) */}
+                            <div className="flex items-center p-1 bg-slate-100 dark:bg-slate-800 rounded-xl overflow-x-auto custom-scroll gap-1">
+                                <button
+                                    type="button"
+                                    onClick={() => cambiarAnio('todos')}
+                                    className={`px-3 py-1.5 text-xs font-bold rounded-lg transition whitespace-nowrap ${
+                                        anioSeleccionado === 'todos'
+                                            ? 'bg-white dark:bg-slate-900 text-blue-600 dark:text-blue-400 shadow-sm'
+                                            : 'text-slate-500 hover:text-slate-700 dark:text-slate-400 dark:hover:text-slate-200'
+                                    }`}
+                                >
+                                    Todos
+                                </button>
+                                {listaAnios.map(anio => {
+                                    const esActivo = anioSeleccionado === anio;
+                                    const esProximo = Number(anio) > Number(obtenerAnioLocalActual());
+                                    return (
+                                        <button
+                                            key={anio}
+                                            type="button"
+                                            onClick={() => cambiarAnio(anio)}
+                                            className={`px-3 py-1.5 text-xs font-bold rounded-lg transition whitespace-nowrap flex items-center gap-1.5 ${
+                                                esActivo
+                                                    ? 'bg-white dark:bg-slate-900 text-blue-600 dark:text-blue-400 shadow-sm'
+                                                    : 'text-slate-500 hover:text-slate-700 dark:text-slate-400 dark:hover:text-slate-200'
+                                            }`}
+                                        >
+                                            <span>{anio}</span>
+                                            {esProximo && !conteoPorAnio[anio] && (
+                                                <span className="w-1.5 h-1.5 rounded-full bg-emerald-500" title={`Listo para registrar ${anio}`}></span>
+                                            )}
+                                        </button>
+                                    );
+                                })}
+                            </div>
                         </div>
-                        <select
-                            value={periodoSeleccionado}
-                            onChange={(e) => setPeriodoSeleccionado(e.target.value)}
-                            className="w-full sm:w-64 px-3.5 py-2 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl text-sm font-semibold text-slate-700 dark:text-slate-200 focus:outline-none focus:ring-2 focus:ring-blue-500 transition"
-                        >
-                            {listaPeriodos.map(p => (
-                                <option key={p} value={p}>{formatoMesEspanol(p)}</option>
-                            ))}
-                        </select>
+
+                        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+                            <select
+                                value={periodoSeleccionado}
+                                onChange={(e) => cambiarPeriodo(e.target.value)}
+                                className="w-full sm:flex-1 px-3.5 py-2.5 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl text-sm font-semibold text-slate-700 dark:text-slate-200 focus:outline-none focus:ring-2 focus:ring-blue-500 transition"
+                            >
+                                {listaPeriodos.map(p => (
+                                    <option key={p} value={p}>{etiquetaOpcionPeriodo(p)}</option>
+                                ))}
+                            </select>
+
+                            {anioSeleccionado !== 'todos' && (
+                                <button
+                                    type="button"
+                                    onClick={() => cambiarPeriodo(esAnioSolo(periodoSeleccionado) ? obtenerMesLocalActual().startsWith(anioSeleccionado) ? obtenerMesLocalActual() : `${anioSeleccionado}-01` : anioSeleccionado)}
+                                    className={`w-full sm:w-auto px-3.5 py-2.5 rounded-xl text-xs font-bold border transition active:scale-95 whitespace-nowrap ${
+                                        esAnioSolo(periodoSeleccionado)
+                                            ? 'bg-blue-50 dark:bg-blue-950/60 text-blue-700 dark:text-blue-300 border-blue-200 dark:border-blue-800'
+                                            : 'bg-slate-50 dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-700'
+                                    }`}
+                                >
+                                    {esAnioSolo(periodoSeleccionado) ? `Ver por mes (${anioSeleccionado})` : `Ver resumen anual ${anioSeleccionado}`}
+                                </button>
+                            )}
+                        </div>
                     </section>
 
                     {/* KPIs Principales */}
@@ -1859,14 +2195,19 @@
                             className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800/80 p-4 rounded-xl flex items-center justify-between"
                             title={periodoSeleccionado === 'Consolidado Total' 
                                 ? 'Total gastado dividido entre los días con registros' 
-                                : `Total gastado (${formatearMoneda(egresos)}) dividido entre ${diasQueVan} ${diasQueVan === 1 ? 'día transcurrido' : 'días transcurridos'}`
+                                : esPeriodoFuturo
+                                    ? 'Este periodo aún no inicia'
+                                    : `Total gastado (${formatearMoneda(egresos)}) dividido entre ${diasQueVan} ${diasQueVan === 1 ? 'día transcurrido' : 'días transcurridos'}`
                             }
                         >
                             <div>
                                 <span className="text-xs font-bold uppercase tracking-wider text-slate-400 dark:text-slate-500">Gasto Diario Promedio</span>
-                                {periodoSeleccionado !== 'Consolidado Total' && diasQueVan > 0 && (
+                                {periodoSeleccionado !== 'Consolidado Total' && (
                                     <span className="text-[10px] text-slate-400 dark:text-slate-500 block font-medium">
-                                        {diasQueVan} {diasQueVan === 1 ? 'día transcurrido' : 'días transcurridos'}
+                                        {esPeriodoFuturo
+                                            ? (esAnioSolo(periodoSeleccionado) ? 'Año por iniciar' : 'Mes por iniciar')
+                                            : (diasQueVan > 0 ? `${diasQueVan} ${diasQueVan === 1 ? 'día transcurrido' : 'días transcurridos'}` : '')
+                                        }
                                     </span>
                                 )}
                             </div>
@@ -1876,15 +2217,20 @@
                         <div 
                             className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800/80 p-4 rounded-xl flex items-center justify-between"
                             title={diasRestantes > 0 
-                                ? `Saldo disponible (${formatearMoneda(disponible)}) dividido entre ${diasRestantes} ${diasRestantes === 1 ? 'día restante' : 'días restantes'}`
-                                : 'Presupuesto diario calculado para los días restantes del mes'
+                                ? `Saldo disponible (${formatearMoneda(disponible)}) dividido entre ${diasRestantes} ${diasRestantes === 1 ? 'día' : 'días'}`
+                                : 'Presupuesto diario calculado para los días restantes del periodo'
                             }
                         >
                             <div>
                                 <span className="text-xs font-bold uppercase tracking-wider text-slate-400 dark:text-slate-500">Gasto Diario Restante</span>
                                 {periodoSeleccionado !== 'Consolidado Total' && (
                                     <span className="text-[10px] text-slate-400 dark:text-slate-500 block font-medium">
-                                        {diasRestantes > 0 ? `${diasRestantes} ${diasRestantes === 1 ? 'día restante' : 'días restantes'}` : (diasQueVan > 0 ? 'Mes concluido' : '')}
+                                        {esPeriodoFuturo
+                                            ? `${diasRestantes} días ${esAnioSolo(periodoSeleccionado) ? 'del año' : 'del mes'}`
+                                            : diasRestantes > 0
+                                                ? `${diasRestantes} ${diasRestantes === 1 ? 'día restante' : 'días restantes'}`
+                                                : (diasQueVan > 0 ? (esAnioSolo(periodoSeleccionado) ? 'Año concluido' : 'Mes concluido') : '')
+                                        }
                                     </span>
                                 )}
                             </div>
@@ -1905,6 +2251,18 @@
                             </p>
                         </div>
                     </section>
+
+                    {/* Evolución Mensual del Año (solo en vista Resumen Anual) */}
+                    {esAnioSolo(periodoSeleccionado) && (ingresos > 0 || egresos > 0) && (
+                        <section className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800/80 p-5 sm:p-6 rounded-2xl shadow-sm transition-colors">
+                            <h2 className="text-xs font-bold text-slate-500 dark:text-slate-400 uppercase tracking-wider mb-4">
+                                Evolución Mensual {periodoSeleccionado} (Ingresos vs Egresos)
+                            </h2>
+                            <div className="relative h-64 w-full">
+                                <canvas ref={canvasAnualRef}></canvas>
+                            </div>
+                        </section>
+                    )}
 
                     {/* Desglose por Categorías */}
                     {egresos > 0 && (
@@ -2052,8 +2410,23 @@
                                 </tbody>
                             </table>
                             {movimientosFiltrados.length === 0 && !cargando && (
-                                <div className="text-center py-10 text-slate-400 text-sm">
-                                    No hay movimientos que coincidan con los filtros seleccionados.
+                                <div className="text-center py-10 px-4 space-y-3">
+                                    <p className="text-slate-400 dark:text-slate-500 text-sm">
+                                        {filtroTipo === 'todos' && filtroCategoria === 'todas' && !busquedaTexto.trim()
+                                            ? `Aún no hay movimientos registrados en ${formatoMesEspanol(periodoSeleccionado)}.`
+                                            : 'No hay movimientos que coincidan con los filtros seleccionados.'
+                                        }
+                                    </p>
+                                    {filtroTipo === 'todos' && filtroCategoria === 'todas' && !busquedaTexto.trim() && (
+                                        <button
+                                            type="button"
+                                            onClick={abrirFormularioParaPeriodo}
+                                            className="inline-flex items-center space-x-2 px-4 py-2 bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold rounded-xl shadow-sm transition active:scale-95"
+                                        >
+                                            <Icon name="plus" className="w-4 h-4" />
+                                            <span>Registrar primer movimiento</span>
+                                        </button>
+                                    )}
                                 </div>
                             )}
                         </div>
